@@ -329,6 +329,20 @@ namespace
     trace.tlsMessage = buf;
   }
 
+  // HTTPClient calls every connect() failure -1 "connection refused". A TLS
+  // code of -1 means the TCP connect or the handshake timed out.
+  String transportErrorText(int code, const WiFiRequestTrace &trace)
+  {
+    String text = "HTTP error code: " + String(code) + " (";
+    if (code != HTTPC_ERROR_CONNECTION_REFUSED)
+      text += HTTPClient::errorToString(code);
+    else if (trace.tlsError < -1)
+      text += "TLS handshake failed: " + trace.tlsMessage;
+    else
+      text += "connect failed or timed out";
+    return text + ")";
+  }
+
   struct HeapSnapshot
   {
     uint32_t freeHeap;
@@ -623,13 +637,14 @@ namespace
     return true;
   }
 
-  // Failures worth one retry on a fresh socket when the request went out on a
-  // reused keep-alive connection. Send failures never reached the server, so
-  // any method is safe; a silent read timeout may have, so only GET/HEAD.
+  // Failures worth one retry on a fresh socket. Connect and send failures never
+  // reached the server, so any method is safe; a silent read timeout may have,
+  // so only GET/HEAD. lwIP's 3 s initial RTO makes one lost SYN cost a budget.
   bool retriableOnFreshConnection(const char *method, int code)
   {
     switch (code)
     {
+    case HTTPC_ERROR_CONNECTION_REFUSED:
     case HTTPC_ERROR_SEND_HEADER_FAILED:
     case HTTPC_ERROR_SEND_PAYLOAD_FAILED:
       return true;
@@ -748,10 +763,9 @@ namespace
     }
     else
     {
-      response.error = "HTTP error code: " + String(response.statusCode) +
-                       " (" + HTTPClient::errorToString(response.statusCode) + ")";
       if (response.statusCode == HTTPC_ERROR_CONNECTION_REFUSED)
         captureConnectFailure(*client, trace);
+      response.error = transportErrorText(response.statusCode, trace);
       // Negative status means transport failure; tear down so next
       // request gets a fresh TLS handshake.
       HTTP::connectionPool.invalidate();
@@ -792,7 +806,7 @@ namespace
 
   /// Pooled request with one retry on a fresh socket. A reused keep-alive
   /// connection can be dead without the client knowing (NAT mapping expired,
-  /// peer FIN without close_notify); the first send on it fails or times out.
+  /// peer FIN without close_notify); a fresh one can lose its SYN or handshake.
   HTTP::HttpResponse executePooledRequest(
       const char *method,
       const String &url,
@@ -810,11 +824,12 @@ namespace
       trace.retried = attempt > 0;
       response = executePooledAttempt(method, url, requestFn, timeoutMs,
                                       requestBody, headers, trace);
-      if (response.statusCode > 0 || !reused ||
+      const bool connectFailed = response.statusCode == HTTPC_ERROR_CONNECTION_REFUSED;
+      if (response.statusCode > 0 || !(reused || connectFailed) ||
           !retriableOnFreshConnection(method, response.statusCode))
         break;
-      debugW("%s %s failed on a reused connection (%d); retrying on a fresh one",
-             method, url.c_str(), response.statusCode);
+      debugW("%s %s failed on a %s connection (%d); retrying on a fresh one",
+             method, url.c_str(), reused ? "reused" : "new", response.statusCode);
     }
     return response;
   }
@@ -890,8 +905,6 @@ namespace
     }
     else
     {
-      response.error = "HTTP error code: " + String(response.statusCode) +
-                       " (" + HTTPClient::errorToString(response.statusCode) + ")";
       if (response.statusCode == HTTPC_ERROR_CONNECTION_REFUSED)
       {
         if (https)
@@ -899,6 +912,7 @@ namespace
         else
           trace.connectFailed = true; // plain TCP: the probe alone explains it
       }
+      response.error = transportErrorText(response.statusCode, trace);
     }
 
     const String resHeaders = (response.statusCode > 0)
