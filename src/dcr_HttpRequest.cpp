@@ -846,6 +846,10 @@ namespace
       WiFiRequestTrace &trace)
   {
     HTTP::HttpResponse response;
+    // Clients must outlive http: ~HTTPClient calls _client->stop(), and on a
+    // destroyed Arduino 3+ NetworkClient that double-frees its shared_ptrs.
+    WiFiClientSecure httpsClient;
+    WiFiClient tcpClient;
     HTTPClient http;
 
     http.setUserAgent(HTTP::userAgent());
@@ -858,8 +862,6 @@ namespace
     // root CA to enable proper TLS verification. Left insecure for now because no
     // CA bundle is provisioned; enabling with a wrong/empty cert bricks all
     // connectivity.
-    WiFiClientSecure httpsClient;
-    WiFiClient tcpClient;
     if (https)
     {
       httpsClient.setInsecure();
